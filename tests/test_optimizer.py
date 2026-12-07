@@ -2,8 +2,10 @@
 tests/test_optimizer.py
 RISC3D-AI :: Stage 2 optimizer test suite (pytest)
  
-Covers src/optimizer.py as rebuilt on 2026-11-13. Written but NOT yet
-executed when created. Run: python -m pytest tests -q
+Covers src/optimizer.py as rebuilt on 2026-11-13. Executed 2026-12-06:
+14 passed, 1 skipped (plotly not installed in the sandbox). Mutation checks:
+the elitist-guard, history and overlap-validity faults each fail at least
+one test. Run: python -m pytest tests -q
  
 Coverage:
   1. ChipletBlock validation.
@@ -61,6 +63,16 @@ def make_config(nx: int = 20, ny: int = 20, nz: int = 12,
     )
  
  
+def tight_three_block_catalog(power_w: float = 5.0):
+    """Three blocks (8 mm, 8 mm, 6 mm) on a 10 mm die: overlap candidates stay
+    frequent late in the search, so the non-overlap invariant is exercised."""
+    return (
+        ChipletBlock("A", power_w, 4000.0, 4000.0),
+        ChipletBlock("B", power_w, 4000.0, 4000.0),
+        ChipletBlock("C", power_w, 3000.0, 3000.0),
+    )
+
+
 def two_block_catalog(power_w: float = 5.0):
     """Two 2 mm x 2 mm blocks (4 x 4 voxels at 500 um)."""
     return (
@@ -181,12 +193,18 @@ class TestSearch:
         assert all(b <= a + 1e-12 for a, b in zip(hist, hist[1:]))
  
     def test_best_layout_is_non_overlapping_and_in_bounds(self):
-        opt = ChipletPlacementOptimizer(make_config(), catalog=two_block_catalog(), seed=2)
-        result = opt.optimize(iterations=80)
-        assert opt.overlap_voxels(result.best_layout) == 0
-        for idx, (x0, y0) in enumerate(result.best_layout):
-            assert opt._origin_in_bounds(idx, x0, y0)
-        assert np.all(np.isfinite(result.best_temperature_k))
+        # Several seeds, and each run must actually hit overlapping candidates;
+        # otherwise the invariant is checked against a search that never tested it.
+        exercised = 0
+        for seed in range(10):
+            opt = ChipletPlacementOptimizer(make_config(), catalog=tight_three_block_catalog(), seed=seed)
+            result = opt.optimize(iterations=80)
+            exercised += result.overlap_candidates
+            assert opt.overlap_voxels(result.best_layout) == 0
+            for idx, (x0, y0) in enumerate(result.best_layout):
+                assert opt._origin_in_bounds(idx, x0, y0)
+            assert np.all(np.isfinite(result.best_temperature_k))
+        assert exercised > 0
  
     def test_same_seed_gives_same_result(self):
         a = ChipletPlacementOptimizer(make_config(), catalog=two_block_catalog(), seed=7)

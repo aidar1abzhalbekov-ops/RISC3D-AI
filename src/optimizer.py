@@ -35,7 +35,12 @@ from typing import List, Optional, Sequence, Tuple
  
 import numpy as np
  
-from src.config_loader import PipelineConfig, stack_layer_bounds, has_top_package
+from src.config_loader import (
+    PipelineConfig,
+    has_top_package,
+    sink_side_for,
+    stack_extents,
+)
 from src.grid_builder import GridBuilder
 from src.thermal_solver import ThermalSolver
  
@@ -133,13 +138,6 @@ class ChipletPlacementOptimizer:
                 f"config must be a PipelineConfig, got {type(config).__name__}"
             )
         config.validate()
-        if has_top_package(config):
-            # The SA evaluation builds its own heatsink-bottom stack and power map; it does not
-            # yet mirror the top-side package. Refuse rather than optimize against the wrong sink.
-            raise OptimizerError(
-                "ChipletPlacementOptimizer does not yet support the top-side package "
-                "(stack.tim1_um / lid_um / tim2_um). Set them to 0 for Stage 2, or use Stage 1."
-            )
         self.config = config
         self.catalog: Tuple[ChipletBlock, ...] = tuple(catalog)
         if not self.catalog:
@@ -152,9 +150,10 @@ class ChipletPlacementOptimizer:
         self.cell_volume = g.dx * g.dy * g.dz
  
         self.extents: Tuple[Tuple[int, int], ...] = self._compute_extents()
-        self.gb, self.z_die_start = self._build_stack()
-        self.solver = ThermalSolver.from_grid_builder(self.gb)
-        self.die_layers = self.nz - self.z_die_start
+        self.sink_side: str = sink_side_for(config)
+        self.gb, self.z_die_start, self.z_die_end = self._build_stack()
+        self.solver = ThermalSolver.from_grid_builder(self.gb, sink_side=self.sink_side)
+        self.die_layers = self.z_die_end - self.z_die_start
  
         logger.info(
             "Optimizer ready: die %dx%d voxels (%.0f x %.0f um), %d blocks, die layers=%d",
@@ -180,18 +179,29 @@ class ChipletPlacementOptimizer:
             extents.append((max(1, w), max(1, d)))
         return tuple(extents)
  
-    def _build_stack(self) -> Tuple[GridBuilder, int]:
+    def _build_stack(self) -> Tuple[GridBuilder, int, int]:
         """Same layer split as main.build_chiplet_stack(), without power.
-        Returns (GridBuilder, z index where the die layer starts)."""
-        nz = self.nz
-        z_interposer_end, z_bump_end = stack_layer_bounds(self.config)
+        Returns (GridBuilder, z_die_start, z_die_end) as voxel indices, half-open."""
+        ext = stack_extents(self.config)
+        z_interposer_end = ext["interposer_end"]
+        z_bump_end = ext["bump_end"]
+        z_die_end = ext["die_end"]
+        z_tim1_end = ext["tim1_end"]
+        z_lid_end = ext["lid_end"]
+        z_tim2_end = ext["tim2_end"]
 
         gb = GridBuilder(config=self.config.to_dict())
         gb.assign_layer(slice(0, z_interposer_end), "silicon")
         gb.assign_layer(slice(z_interposer_end, z_bump_end), "bump_underfill_composite")
-        gb.assign_layer(slice(z_bump_end, nz), "silicon")
+        gb.assign_layer(slice(z_bump_end, z_die_end), "silicon")
+        if z_tim1_end > z_die_end:
+            gb.assign_layer(slice(z_die_end, z_tim1_end), "tim_top")
+        if z_lid_end > z_tim1_end:
+            gb.assign_layer(slice(z_tim1_end, z_lid_end), "copper")
+        if z_tim2_end > z_lid_end:
+            gb.assign_layer(slice(z_lid_end, z_tim2_end), "tim_top")
         gb.tag_boundaries()
-        return gb, z_bump_end
+        return gb, z_bump_end, z_die_end
  
     # ------------------------------------------------------------------
     # Layout geometry
@@ -265,7 +275,7 @@ class ChipletPlacementOptimizer:
             w, d = self.extents[idx]
             n_cells = w * d * self.die_layers
             density = blk.power_w / (n_cells * self.cell_volume)  # W/m^3
-            q[x0:x0 + w, y0:y0 + d, self.z_die_start:] += density
+            q[x0:x0 + w, y0:y0 + d, self.z_die_start:self.z_die_end] += density
         return q
  
     def _evaluate(self, layout: Tuple[Tuple[int, int], ...]):
@@ -274,8 +284,16 @@ class ChipletPlacementOptimizer:
         overlap = self.overlap_voxels(layout)
         if overlap > 0:
             return OVERLAP_BASE_PENALTY + OVERLAP_VOXEL_COEFF * overlap, None, None
-        self.solver.q_map[...] = self._power_map(layout)
+        q = self._power_map(layout)
+        if self.sink_side == "top":
+            # The solver works in the mirrored frame when the sink is on top.
+            self.solver.q_map[...] = q[:, :, ::-1]
+        else:
+            self.solver.q_map[...] = q
         T = self.solver.solve_steady_state(apply_result=False)
+        if self.sink_side == "top":
+            # Return T in the physical frame so report z-indexing is the same for either sink.
+            T = np.ascontiguousarray(T[:, :, ::-1])
         peak_c = float(np.max(T)) - KELVIN_OFFSET
         return peak_c, peak_c, T
  
@@ -431,7 +449,7 @@ def render_optimization_plotly_report(
     )
  
     z_die0 = _die_start_index(config) * g.dz * 1e6
-    z_die1 = g.nz * g.dz * 1e6
+    z_die1 = stack_extents(config)["die_end"] * g.dz * 1e6
     wx, wy, wz = [], [], []
     for (x0v, y0v), (w, d), blk in zip(result.best_layout, result.extents, result.catalog):
         x0 = x0v * g.dx * 1e6
@@ -468,6 +486,5 @@ def render_optimization_plotly_report(
  
  
 def _die_start_index(config: PipelineConfig) -> int:
-    """Die-layer start index, from the same stack_layer_bounds() used by _build_stack()."""
-    _, z_bump_end = stack_layer_bounds(config)
-    return z_bump_end
+    """Die-layer start index, from the same stack_extents() used by _build_stack()."""
+    return stack_extents(config)["bump_end"]

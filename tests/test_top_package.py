@@ -140,11 +140,46 @@ class TestTopPackageSolve:
         assert float(T_high.max()) < float(T_low.max())
 
 
+class TestOptimizerTopSide:
+    def test_optimizer_accepts_top_package_and_uses_top_sink(self):
+        from src.optimizer import ChipletBlock, ChipletPlacementOptimizer
+        cfg = _cfg()
+        opt = ChipletPlacementOptimizer(cfg, catalog=(ChipletBlock("A", 5.0, 1000.0, 1000.0),))
+        ext = stack_extents(cfg)
+        assert opt.sink_side == "top"
+        assert opt.z_die_start == ext["bump_end"]
+        assert opt.z_die_end == ext["die_end"]
+        assert opt.die_layers == ext["die_end"] - ext["bump_end"]
+
+    def test_evaluate_matches_hand_placed_top_sink_solve(self):
+        from src.optimizer import ChipletBlock, ChipletPlacementOptimizer
+        cfg = _cfg(nz=20)
+        ext = stack_extents(cfg)
+        blk = ChipletBlock("A", 5.0, 1000.0, 1000.0)  # 2 x 2 voxels at DX = 500 um
+        opt = ChipletPlacementOptimizer(cfg, catalog=(blk,))
+        x0, y0 = 1, 2
+        w, d = opt.extents[0]
+        assert (w, d) == (2, 2)
+
+        _, peak_c, T_opt = opt._evaluate(((x0, y0),))
+
+        # Reference: power placed by hand in the physical frame, then the same top-sink solve.
+        # from_grid_builder mirrors gb.q_map into the solver frame; the solver returns the
+        # mirrored T, which is unmirrored here before comparing field-for-field.
+        gb = _build(cfg)
+        n_cells = w * d * (ext["die_end"] - ext["bump_end"])
+        density = blk.power_w / (n_cells * DX * DX * DZ)
+        gb.q_map[...] = 0.0
+        gb.q_map[x0:x0 + w, y0:y0 + d, ext["bump_end"]:ext["die_end"]] = density
+        solver = ThermalSolver.from_grid_builder(gb, sink_side="top")
+        T_ref = solver.solve_steady_state(apply_result=False)[:, :, ::-1]
+
+        np.testing.assert_allclose(T_opt, T_ref, rtol=1e-9, atol=1e-6)
+        assert peak_c == pytest.approx(float(T_ref.max()) - 273.15, abs=1e-9)
+        assert float(np.sum(solver.q_map)) * DX * DX * DZ == pytest.approx(5.0, rel=1e-9)
+
+
 class TestGuards:
-    def test_optimizer_refuses_top_package(self):
-        from src.optimizer import ChipletPlacementOptimizer, OptimizerError
-        with pytest.raises(OptimizerError, match="top-side package"):
-            ChipletPlacementOptimizer(_cfg())
 
     def test_negative_thickness_rejected(self):
         with pytest.raises(ConfigError, match="must be >= 0"):
