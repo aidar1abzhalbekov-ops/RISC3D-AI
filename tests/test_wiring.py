@@ -122,6 +122,8 @@ class TestExitCodes:
 
         monkeypatch.setattr(optimizer_module, "render_optimization_plotly_report", fake_render)
         monkeypatch.setattr(cli, "render_optimization_plotly_report", fake_render)
+        monkeypatch.setattr(optimizer_module, "render_floorplan_report", fake_render)
+        monkeypatch.setattr(cli, "render_floorplan_report", fake_render)
         rc = cli.main(["--nx", "40", "--ny", "40", "--nz", "24", "--total-steps", "3",
                        "--optimize", "--optimize-iterations", "5",
                        "--no-browser", "--output-dir", str(tmp_path)])
@@ -129,3 +131,4 @@ class TestExitCodes:
         assert rc == 0
         assert "CHIPLET PLACEMENT OPTIMIZATION RESULTS (Stage 2)" in out
         assert (tmp_path / "optimized_thermal_report.html").exists()
+        assert "Wrote chiplet floorplan view" in out

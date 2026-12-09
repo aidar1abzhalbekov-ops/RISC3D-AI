@@ -485,6 +485,84 @@ def render_optimization_plotly_report(
     return output_path
  
  
+FLOORPLAN_DEFAULT_PATH = os.path.join("outputs", "optimized_floorplan.html")
+
+
+def block_temperature_stats(result: OptimizationResult, config: PipelineConfig) -> List[dict]:
+    """Per-block peak and mean temperature (deg C) over each block's footprint, taken over
+    the die layers only: the silicon that dissipates the block's power. Uses the same die
+    slice as the power map, so a block's numbers come from the layers that heat it."""
+    g = config.grid
+    T_c = result.best_temperature_k - KELVIN_OFFSET
+    if T_c.shape != (g.nx, g.ny, g.nz):
+        raise OptimizerError(
+            f"best_temperature_k shape {T_c.shape} does not match grid ({g.nx}, {g.ny}, {g.nz})"
+        )
+    z0 = _die_start_index(config)
+    z1 = stack_extents(config)["die_end"]
+    stats: List[dict] = []
+    for (x0, y0), (w, d), blk in zip(result.best_layout, result.extents, result.catalog):
+        region = T_c[x0:x0 + w, y0:y0 + d, z0:z1]
+        stats.append({
+            "name": blk.name,
+            "power_w": blk.power_w,
+            "x0": x0, "y0": y0, "w": w, "d": d,
+            "peak_c": float(region.max()),
+            "mean_c": float(region.mean()),
+        })
+    return stats
+
+
+def render_floorplan_report(
+    result: OptimizationResult,
+    config: PipelineConfig,
+    output_path: str = FLOORPLAN_DEFAULT_PATH,
+) -> str:
+    """
+    Writes a self-contained 2D floorplan view (plotly.js inlined): the die-layer
+    temperature map (hottest die layer per column) with each chiplet outlined and
+    labelled with its name, power and peak temperature over its footprint.
+    """
+    stats = block_temperature_stats(result, config)  # also checks the grid shape
+    import plotly.graph_objects as go
+
+    g = config.grid
+    T_c = result.best_temperature_k - KELVIN_OFFSET
+    z0 = _die_start_index(config)
+    z1 = stack_extents(config)["die_end"]
+    die_map = T_c[:, :, z0:z1].max(axis=2)  # shape (nx, ny)
+
+    xc = (np.arange(g.nx) + 0.5) * g.dx * 1e6
+    yc = (np.arange(g.ny) + 0.5) * g.dy * 1e6
+    fig = go.Figure(go.Heatmap(
+        z=die_map.T, x=xc, y=yc, colorscale="Turbo",
+        colorbar=dict(title="°C"),
+    ))
+    for s in stats:
+        x0 = s["x0"] * g.dx * 1e6
+        x1 = (s["x0"] + s["w"]) * g.dx * 1e6
+        y0 = s["y0"] * g.dy * 1e6
+        y1 = (s["y0"] + s["d"]) * g.dy * 1e6
+        fig.add_shape(type="rect", x0=x0, x1=x1, y0=y0, y1=y1,
+                      line=dict(color="white", width=2))
+        fig.add_annotation(
+            x=(x0 + x1) / 2, y=(y0 + y1) / 2, showarrow=False,
+            text=f"<b>{s['name']}</b><br>{s['power_w']:.1f} W<br>peak {s['peak_c']:.1f} °C",
+            font=dict(color="white", size=12), bgcolor="rgba(0,0,0,0.5)",
+        )
+    fig.update_layout(
+        title=f"RISC3D-AI floorplan -- die peak {float(die_map.max()):.2f} °C",
+        xaxis_title="X (µm)", yaxis_title="Y (µm)",
+        yaxis=dict(scaleanchor="x", scaleratio=1),
+        height=700,
+    )
+    out_dir = os.path.dirname(output_path) or "."
+    os.makedirs(out_dir, exist_ok=True)
+    fig.write_html(output_path, include_plotlyjs=True, full_html=True)
+    logger.info("Wrote floorplan report to %s", output_path)
+    return output_path
+
+
 def _die_start_index(config: PipelineConfig) -> int:
     """Die-layer start index, from the same stack_extents() used by _build_stack()."""
     return stack_extents(config)["bump_end"]

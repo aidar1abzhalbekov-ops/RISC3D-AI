@@ -74,7 +74,7 @@ from src.thermal_solver import ThermalSolver, ThermalSolverError
 from src.visualization import ThermalVisualizer, VisualizationError
 from src.optimizer import (
     ChipletPlacementOptimizer, OptimizerError, PlacementFitError,
-    render_optimization_plotly_report,
+    render_floorplan_report, render_optimization_plotly_report,
 )
 
 
@@ -441,6 +441,10 @@ def run_stage2(optimizer: ChipletPlacementOptimizer, config: PipelineConfig,
     report_path = os.path.join(config.visualization.output_dir, "optimized_thermal_report.html")
     os.makedirs(os.path.dirname(report_path) or ".", exist_ok=True)
     html_path = render_optimization_plotly_report(result, config, output_path=report_path)
+
+    floorplan_path = os.path.join(config.visualization.output_dir, "optimized_floorplan.html")
+    render_floorplan_report(result, config, output_path=floorplan_path)
+    print(f"[main] Wrote chiplet floorplan view: {os.path.abspath(floorplan_path)}")
 
     if open_browser:
         abs_path = os.path.abspath(html_path)
