@@ -46,6 +46,7 @@ from src.thermal_solver import ThermalSolver
  
 logger = logging.getLogger("RISC3D-AI.Optimizer")
  
+POWER_PLACEMENTS = ("volumetric", "planar_beol")
 OVERLAP_BASE_PENALTY = 500.0      # from the design notes
 OVERLAP_VOXEL_COEFF = 10.0        # ASSUMPTION: per-overlapping-voxel penalty
 KELVIN_OFFSET = 273.15
@@ -132,6 +133,7 @@ class ChipletPlacementOptimizer:
         config: PipelineConfig,
         catalog: Sequence[ChipletBlock] = DEFAULT_CHIPLET_CATALOG,
         seed: Optional[int] = 0,
+        power_placement: str = "volumetric",
     ):
         if not isinstance(config, PipelineConfig):
             raise OptimizerError(
@@ -143,6 +145,11 @@ class ChipletPlacementOptimizer:
         if not self.catalog:
             raise OptimizerError("catalog must contain at least one ChipletBlock.")
         self.rng = random.Random(seed)
+        if power_placement not in POWER_PLACEMENTS:
+            raise OptimizerError(
+                f"power_placement must be one of {POWER_PLACEMENTS}, got {power_placement!r}"
+            )
+        self.power_placement = power_placement
  
         g = config.grid
         self.nx, self.ny, self.nz = g.nx, g.ny, g.nz
@@ -267,15 +274,25 @@ class ChipletPlacementOptimizer:
     # Thermal evaluation
     # ------------------------------------------------------------------
     def _power_map(self, layout: Sequence[Tuple[int, int]]) -> np.ndarray:
+        """Volumetric: each block's power is spread through the whole die thickness.
+        Planar (flip-chip): each block's power is one voxel layer at the die's
+        bottom face, where the BEOL (devices) sits on the bump side. The true
+        BEOL is ~1 um, below the grid's resolution, so one dz-thick layer is the
+        sub-grid approximation; the layer is the only place power is deposited."""
         q = np.zeros((self.nx, self.ny, self.nz), dtype=np.float64)
         for idx, blk in enumerate(self.catalog):
             if blk.power_w == 0.0:
                 continue
             x0, y0 = layout[idx]
             w, d = self.extents[idx]
-            n_cells = w * d * self.die_layers
-            density = blk.power_w / (n_cells * self.cell_volume)  # W/m^3
-            q[x0:x0 + w, y0:y0 + d, self.z_die_start:self.z_die_end] += density
+            if self.power_placement == "planar_beol":
+                n_cells = w * d
+                density = blk.power_w / (n_cells * self.cell_volume)  # W/m^3
+                q[x0:x0 + w, y0:y0 + d, self.z_die_start:self.z_die_start + 1] += density
+            else:
+                n_cells = w * d * self.die_layers
+                density = blk.power_w / (n_cells * self.cell_volume)  # W/m^3
+                q[x0:x0 + w, y0:y0 + d, self.z_die_start:self.z_die_end] += density
         return q
  
     def _evaluate(self, layout: Tuple[Tuple[int, int], ...]):
