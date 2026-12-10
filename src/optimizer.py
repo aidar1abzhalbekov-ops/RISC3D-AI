@@ -133,7 +133,7 @@ class ChipletPlacementOptimizer:
         config: PipelineConfig,
         catalog: Sequence[ChipletBlock] = DEFAULT_CHIPLET_CATALOG,
         seed: Optional[int] = 0,
-        power_placement: str = "volumetric",
+        power_placement: str = "planar_beol",
     ):
         if not isinstance(config, PipelineConfig):
             raise OptimizerError(

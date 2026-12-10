@@ -167,10 +167,11 @@ class TestOptimizerTopSide:
         # from_grid_builder mirrors gb.q_map into the solver frame; the solver returns the
         # mirrored T, which is unmirrored here before comparing field-for-field.
         gb = _build(cfg)
-        n_cells = w * d * (ext["die_end"] - ext["bump_end"])
+        # Planar flip-chip placement (the optimizer default): one layer at the die's bump-side face.
+        n_cells = w * d
         density = blk.power_w / (n_cells * DX * DX * DZ)
         gb.q_map[...] = 0.0
-        gb.q_map[x0:x0 + w, y0:y0 + d, ext["bump_end"]:ext["die_end"]] = density
+        gb.q_map[x0:x0 + w, y0:y0 + d, ext["bump_end"]:ext["bump_end"] + 1] = density
         solver = ThermalSolver.from_grid_builder(gb, sink_side="top")
         T_ref = solver.solve_steady_state(apply_result=False)[:, :, ::-1]
 
