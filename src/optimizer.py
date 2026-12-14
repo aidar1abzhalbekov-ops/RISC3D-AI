@@ -41,7 +41,7 @@ from src.config_loader import (
     sink_side_for,
     stack_extents,
 )
-from src.grid_builder import GridBuilder
+from src.grid_builder import MATERIALS, GridBuilder
 from src.thermal_solver import ThermalSolver
  
 logger = logging.getLogger("RISC3D-AI.Optimizer")
@@ -63,13 +63,46 @@ class PlacementFitError(OptimizerError):
  
  
 @dataclass(frozen=True)
+class LayerSpec:
+    """One vertical layer of a chiplet's own stack, bottom to top.
+    material must be a key of grid_builder.MATERIALS; thickness_um in micrometres."""
+    material: str
+    thickness_um: float
+
+    def __post_init__(self) -> None:
+        if self.material not in MATERIALS:
+            raise OptimizerError(
+                f"LayerSpec.material '{self.material}' is not in the material library "
+                f"({sorted(MATERIALS)})."
+            )
+        if self.thickness_um <= 0:
+            raise OptimizerError(
+                f"LayerSpec({self.material}): thickness_um must be > 0, got {self.thickness_um}"
+            )
+
+
+@dataclass(frozen=True)
 class ChipletBlock:
-    """A chiplet with a physical footprint (micrometres) and power (W)."""
+    """A chiplet with a physical footprint (micrometres) and power (W).
+
+    stack: optional per-block vertical layers (bottom to top). Empty tuple means
+        the block has no stack of its own and the die layers apply unchanged.
+    power_plane: index into stack of the layer that receives the block's power
+        as a planar source. Required when stack is non-empty, forbidden otherwise.
+        ASSUMPTION: an index, not an interface name, until the material library
+        (roadmap step 3) defines names such as 'beol'.
+
+    The stack is validated here but is NOT yet used by the solver or the power
+    map. Applying it needs per-candidate material painting, which changes the
+    conduction operator; that is a separate, reviewed step.
+    """
     name: str
     power_w: float
     width_um: float
     depth_um: float
- 
+    stack: Tuple[LayerSpec, ...] = ()
+    power_plane: Optional[int] = None
+
     def __post_init__(self) -> None:
         if not self.name:
             raise OptimizerError("ChipletBlock.name must be non-empty.")
@@ -80,6 +113,21 @@ class ChipletBlock:
                 f"{self.name}: width_um/depth_um must be > 0, got "
                 f"({self.width_um}, {self.depth_um})"
             )
+        if not isinstance(self.stack, tuple):
+            raise OptimizerError(f"{self.name}: stack must be a tuple of LayerSpec.")
+        for layer in self.stack:
+            if not isinstance(layer, LayerSpec):
+                raise OptimizerError(f"{self.name}: stack entries must be LayerSpec, got {type(layer).__name__}")
+        if self.stack:
+            if self.power_plane is None:
+                raise OptimizerError(f"{self.name}: power_plane is required when stack is set.")
+            if not (0 <= self.power_plane < len(self.stack)):
+                raise OptimizerError(
+                    f"{self.name}: power_plane={self.power_plane} out of range for "
+                    f"{len(self.stack)}-layer stack."
+                )
+        elif self.power_plane is not None:
+            raise OptimizerError(f"{self.name}: power_plane given without a stack.")
  
  
 # Footprints from claude/CLAUDE_md_working_agreement.md (Appendix: catalog).
