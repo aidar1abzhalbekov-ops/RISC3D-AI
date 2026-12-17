@@ -109,6 +109,31 @@ MATERIALS: Dict[str, Dict[str, float]] = {
         "cp": 450.0,                            # volumetric mix estimate (unchanged)
     },
     "ambient_air": {"k": 0.026, "rho": 1.2, "cp": 1005.0},
+
+    # ------------------------------------------------------------------
+    # Stage 3 library additions (roadmap step 3). Each k carries its source.
+    # rho and cp are ASSUMPTIONS, not sourced: the steady solver checks that
+    # rho*cp > 0 and only the transient path uses them. Source them before any
+    # transient result that uses these materials is reported.
+    # ------------------------------------------------------------------
+    # Low-k BEOL dielectric, effective isotropic k. Source: arXiv 2609.20379 reports
+    # effective BEOL kappa "approaching 1 W/m-K" with dielectric kappa <= 1.5 W/m-K.
+    "beol_lowk": {"k": 1.0, "rho": 2000.0, "cp": 1000.0},
+    # Glass interposer, bulk k ~1 W/mK. Source: Emerald HFF 10.1108/HFF-09-2015-0378
+    # (glass has "low thermal conductivity (~1 W/m K)").
+    "glass_interposer": {"k": 1.0, "rho": 2500.0, "cp": 750.0},
+    # Standard epoxy mold compound, k = 1 W/mK. Source: US 10109502 ("a normal mold
+    # compound component having 1 W/m-K thermal conductivity").
+    "mold_compound": {"k": 1.0, "rho": 1900.0, "cp": 1000.0},
+    # Thermally enhanced mold compound, k = 2.0 W/mK, midpoint of the 1.7-2.3 W/mK
+    # high-thermal grade. Source: Panasonic CV3300/CV4380 product line.
+    "mold_compound_enhanced": {"k": 2.0, "rho": 1900.0, "cp": 1000.0},
+    # Indium TIM, bulk k = 86 W/mK. Source: Indium Corporation TIM product page. This
+    # is the vendor's own figure, not an independent measurement.
+    "tim_indium": {"k": 86.0, "rho": 7310.0, "cp": 233.0},
+    # Graphite-in-indium composite film, apparent k = 2.335 W/mK measured at 40 psi
+    # with 19.3 vol% graphite. Source: US 8334592, Example 17.
+    "tim_graphite_indium": {"k": 2.335, "rho": 4000.0, "cp": 500.0},
 }
 
 # Spatial sanity bounds. dx/dy are in-plane cell sizes and span the die scale
