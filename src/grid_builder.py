@@ -134,6 +134,14 @@ MATERIALS: Dict[str, Dict[str, float]] = {
     # Graphite-in-indium composite film, apparent k = 2.335 W/mK measured at 40 psi
     # with 19.3 vol% graphite. Source: US 8334592, Example 17.
     "tim_graphite_indium": {"k": 2.335, "rho": 4000.0, "cp": 500.0},
+    # Enhanced underfill: Al2O3/BN-filled epoxy at 80 wt%, k = 1.72 W/mK. Source: Polymers
+    # 2021, 13(1):147 (doi:10.3390/polym13010147). Pristine epoxy is 0.22 W/mK in the same paper.
+    "underfill_enhanced": {"k": 1.72, "rho": 1800.0, "cp": 1000.0},
+    # Polymer gap-filler pad, k = 3.2 W/mK. Source: Parker Chomerics THERM-A-GAP PAD 30 datasheet.
+    "tim_polymer_pad": {"k": 3.2, "rho": 2500.0, "cp": 1000.0},
+    # HBM stack, effective anisotropic k: in-plane 100 W/mK, through-plane 7 W/mK. Source:
+    # arXiv 2303.06785 (whole-device estimate from 3omega and x-ray tomography).
+    "hbm_stack": {"kx": 100.0, "ky": 100.0, "kz": 7.0, "rho": 2500.0, "cp": 700.0},
 }
 
 # Spatial sanity bounds. dx/dy are in-plane cell sizes and span the die scale

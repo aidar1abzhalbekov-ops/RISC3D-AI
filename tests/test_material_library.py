@@ -11,6 +11,8 @@ NEW = {
     "mold_compound_enhanced": 2.0,
     "tim_indium": 86.0,
     "tim_graphite_indium": 2.335,
+    "underfill_enhanced": 1.72,
+    "tim_polymer_pad": 3.2,
 }
 
 EXISTING = {
@@ -43,6 +45,25 @@ class TestNewEntries:
 
     def test_graphite_indium_below_pure_indium(self):
         assert MATERIALS["tim_graphite_indium"]["k"] < MATERIALS["tim_indium"]["k"]
+
+
+class TestHbmStack:
+    def test_in_plane_and_through_plane_values(self):
+        # arXiv 2303.06785: effective in-plane 100 W/m-K, through-plane 7 W/m-K.
+        hbm = MATERIALS["hbm_stack"]
+        assert hbm["kx"] == pytest.approx(100.0)
+        assert hbm["ky"] == pytest.approx(100.0)
+        assert hbm["kz"] == pytest.approx(7.0)
+
+    def test_through_plane_below_in_plane(self):
+        hbm = MATERIALS["hbm_stack"]
+        assert hbm["kz"] < hbm["kx"]
+
+    def test_hbm_assigns_anisotropically(self):
+        gb = GridBuilder(config=None)
+        gb.assign_region("hbm_stack", z_slice=slice(0, 1))
+        assert gb.kx_map[0, 0, 0] == pytest.approx(100.0)
+        assert gb.kz_map[0, 0, 0] == pytest.approx(7.0)
 
 
 class TestExistingUnchanged:
