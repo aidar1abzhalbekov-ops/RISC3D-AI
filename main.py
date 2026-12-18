@@ -88,6 +88,13 @@ class RunOptions:
     total_steps: int = 100
     optimize: bool = False
     optimize_iterations: int = 2000
+    power_placement: str = "planar_beol"
+
+
+# Stage 1 power placement. "planar_beol" (default): flip-chip, the power sits in one voxel
+# layer at the die's bottom face, on the bump side where the BEOL is. "volumetric": the
+# power is spread through the full die thickness (the old default, kept for comparison).
+STAGE1_POWER_PLACEMENTS = ("planar_beol", "volumetric")
 
 
 @dataclass
@@ -248,6 +255,9 @@ def build_cli_parser() -> argparse.ArgumentParser:
                          help="Also run the Stage 2 chiplet placement optimizer after Stage 1.")
     parser.add_argument("--optimize-iterations", type=int, default=2000,
                          help="Simulated-annealing iterations for Stage 2 (used with --optimize).")
+    parser.add_argument("--power-placement", type=str, default="planar_beol",
+                         choices=STAGE1_POWER_PLACEMENTS,
+                         help="Stage 1 heat source: planar_beol (flip-chip, default) or volumetric.")
     parser.add_argument("--preset", type=str, default=None, choices=sorted(COOLING_PRESETS),
                          help="Named cooling preset: sets die power and h_convective together "
                               "(overrides --die-power-w and --h-convective).")
@@ -266,7 +276,8 @@ def build_config_from_flags(args: argparse.Namespace):
                              solver=solver, visualization=viz)
     config.validate()
     options = RunOptions(total_steps=args.total_steps, optimize=args.optimize,
-                         optimize_iterations=args.optimize_iterations)
+                         optimize_iterations=args.optimize_iterations,
+                         power_placement=args.power_placement)
     return config, options
 
 
@@ -282,7 +293,8 @@ def steady_peak_temperature_c(config: PipelineConfig) -> float:
     return float(T.max()) - 273.15
 
 
-def build_chiplet_stack(config: PipelineConfig) -> GridBuilder:
+def build_chiplet_stack(config: PipelineConfig,
+                        power_placement: str = "planar_beol") -> GridBuilder:
     """
     Constructs a 3-region CoWoS-style vertical stack:
       z-layer 0 .. z_interposer_top      : passive Si interposer (bottom)
@@ -322,7 +334,18 @@ def build_chiplet_stack(config: PipelineConfig) -> GridBuilder:
         y_slice = slice(margin_y, ny - margin_y)
         z_slice = slice(z_bump_end, z_die_end)
 
-        gb.add_power_source(power_watts=config.power.die_power_w, x_slice=x_slice, y_slice=y_slice, z_slice=z_slice)
+        if power_placement not in STAGE1_POWER_PLACEMENTS:
+            raise PipelineError(f"power_placement must be one of {STAGE1_POWER_PLACEMENTS}, "
+                                f"got {power_placement!r}")
+        if power_placement == "planar_beol":
+            # Flip-chip: the BEOL faces the microbumps, so the power is one voxel layer at
+            # the die's bottom face (z_bump_end). Sub-grid approximation of a ~1 um layer.
+            z_plane = slice(z_bump_end, z_bump_end + 1)
+            gb.add_power_source(power_watts=config.power.die_power_w, x_slice=x_slice, y_slice=y_slice,
+                                z_slice=z_plane)
+        else:
+            gb.add_power_source(power_watts=config.power.die_power_w, x_slice=x_slice, y_slice=y_slice,
+                                z_slice=z_slice)
         gb.validate_grid()
     except GridBuilderError as exc:
         raise PipelineError(f"Chiplet stack assembly failed: {exc}") from exc
@@ -335,17 +358,19 @@ def build_chiplet_stack(config: PipelineConfig) -> GridBuilder:
         f"[main] Stack assembled: interposer z[0:{z_interposer_end}], "
         f"bump+underfill z[{z_interposer_end}:{z_bump_end}], "
         f"Si die z[{z_bump_end}:{z_die_end}]{top_note} with {config.power.die_power_w:.2f}W active source "
+        f"({power_placement}) "
         f"over footprint x[{margin_x}:{nx - margin_x}] y[{margin_y}:{ny - margin_y}]"
     )
     return gb
 
 
-def run_pipeline(config: PipelineConfig, total_steps: int, open_browser: bool) -> dict:
+def run_pipeline(config: PipelineConfig, total_steps: int, open_browser: bool,
+                 power_placement: str = "planar_beol") -> dict:
     timing = TimingReport()
 
     # --- Phase 1: Grid construction ---
     t0 = time.perf_counter()
-    gb = build_chiplet_stack(config)
+    gb = build_chiplet_stack(config, power_placement=power_placement)
     timing.grid_build_s = time.perf_counter() - t0
 
     # --- Phase 2: Solver initialization ---
@@ -468,7 +493,8 @@ def main(argv=None) -> int:
         if args.config is not None:
             config = load_config(args.config)
             options = RunOptions(total_steps=args.total_steps, optimize=args.optimize,
-                                 optimize_iterations=args.optimize_iterations)
+                                 optimize_iterations=args.optimize_iterations,
+                                 power_placement=args.power_placement)
         elif argv is None and len(sys.argv) == 1:
             # `python main.py` with truly no arguments -> interactive prompts.
             config, options = run_interactive_prompts()
@@ -518,7 +544,8 @@ def main(argv=None) -> int:
 
     # --- Stage 1: thermal simulation ---
     try:
-        outcome = run_pipeline(config, options.total_steps, open_browser=open_browser)
+        outcome = run_pipeline(config, options.total_steps, open_browser=open_browser,
+                               power_placement=options.power_placement)
     except PipelineError as exc:
         print(f"\n[FATAL] Pipeline aborted: {exc}", file=sys.stderr)
         return 1

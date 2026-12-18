@@ -43,11 +43,38 @@ from src.config_loader import (
 )
 from src.grid_builder import MATERIALS, GridBuilder
 from src.thermal_solver import ThermalSolver
+from src.floorplan_constraints import FloorplanConstraints, check_floorplan
  
 logger = logging.getLogger("RISC3D-AI.Optimizer")
  
 POWER_PLACEMENTS = ("volumetric", "planar_beol")
 OVERLAP_BASE_PENALTY = 500.0      # from the design notes
+@dataclass(frozen=True)
+class ObjectiveWeights:
+    """SA cost weights (roadmap step 7).
+
+    cost = thermal * peak_c + wirelength * wl_mm + constraint_penalty * n_violations
+
+    wl_mm is the sum over nets of the Manhattan distance between block centres, in mm.
+    The defaults (thermal=1, everything else 0) reproduce the original peak-temperature
+    cost exactly. Overlapping layouts keep their existing penalty and skip the solve.
+    """
+    thermal: float = 1.0
+    wirelength: float = 0.0
+    constraint_penalty: float = 0.0
+    nets: Tuple[Tuple[str, str], ...] = ()
+    constraints: Optional[FloorplanConstraints] = None
+
+    def __post_init__(self) -> None:
+        for name in ("thermal", "wirelength", "constraint_penalty"):
+            v = getattr(self, name)
+            if not math.isfinite(v) or v < 0:
+                raise OptimizerError(f"{name} weight must be finite and >= 0, got {v}")
+        for a, b in self.nets:
+            if a == b:
+                raise OptimizerError(f"net connects block {a!r} to itself")
+
+
 OVERLAP_VOXEL_COEFF = 10.0        # ASSUMPTION: per-overlapping-voxel penalty
 KELVIN_OFFSET = 273.15
 PLOT_MAX_POINTS = 60_000          # ASSUMPTION: point-cloud subsample cap
@@ -182,6 +209,7 @@ class ChipletPlacementOptimizer:
         catalog: Sequence[ChipletBlock] = DEFAULT_CHIPLET_CATALOG,
         seed: Optional[int] = 0,
         power_placement: str = "planar_beol",
+        objective: Optional["ObjectiveWeights"] = None,
     ):
         if not isinstance(config, PipelineConfig):
             raise OptimizerError(
@@ -198,6 +226,11 @@ class ChipletPlacementOptimizer:
                 f"power_placement must be one of {POWER_PLACEMENTS}, got {power_placement!r}"
             )
         self.power_placement = power_placement
+        self.objective: ObjectiveWeights = objective if objective is not None else ObjectiveWeights()
+        names = {blk.name for blk in self.catalog}
+        for a, b in self.objective.nets:
+            if a not in names or b not in names:
+                raise OptimizerError(f"net ({a!r}, {b!r}) references a block not in the catalog")
  
         g = config.grid
         self.nx, self.ny, self.nz = g.nx, g.ny, g.nz
@@ -343,6 +376,25 @@ class ChipletPlacementOptimizer:
                 q[x0:x0 + w, y0:y0 + d, self.z_die_start:self.z_die_end] += density
         return q
  
+    def _objective_terms(self, layout: Sequence[Tuple[int, int]]) -> Tuple[float, int]:
+        """(wirelength in mm over all nets, number of constraint violations)."""
+        o = self.objective
+        wl_mm = 0.0
+        if o.nets:
+            centers = {}
+            for i, blk in enumerate(self.catalog):
+                x0, y0 = layout[i]
+                w, d = self.extents[i]
+                centers[blk.name] = ((x0 + w / 2.0) * self.dx * 1e6, (y0 + d / 2.0) * self.dy * 1e6)
+            for a, b in o.nets:
+                ax, ay = centers[a]
+                bx, by = centers[b]
+                wl_mm += (abs(ax - bx) + abs(ay - by)) / 1000.0
+        n_viol = 0
+        if o.constraints is not None:
+            n_viol = len(check_floorplan(layout, self.extents, self.catalog, self.config, o.constraints))
+        return wl_mm, n_viol
+
     def _evaluate(self, layout: Tuple[Tuple[int, int], ...]):
         """Returns (cost, peak_c_or_None, T_k_or_None).
         Overlapping layouts are not solved."""
@@ -360,7 +412,10 @@ class ChipletPlacementOptimizer:
             # Return T in the physical frame so report z-indexing is the same for either sink.
             T = np.ascontiguousarray(T[:, :, ::-1])
         peak_c = float(np.max(T)) - KELVIN_OFFSET
-        return peak_c, peak_c, T
+        wl_mm, n_viol = self._objective_terms(layout)
+        o = self.objective
+        cost = o.thermal * peak_c + o.wirelength * wl_mm + o.constraint_penalty * n_viol
+        return cost, peak_c, T
  
     # ------------------------------------------------------------------
     # Search
@@ -631,3 +686,73 @@ def render_floorplan_report(
 def _die_start_index(config: PipelineConfig) -> int:
     """Die-layer start index, from the same stack_extents() used by _build_stack()."""
     return stack_extents(config)["bump_end"]
+
+def stack_voxel_counts(stack, dz: float) -> List[int]:
+    """Voxels per LayerSpec, bottom to top. Each thickness must be a whole number of dz
+    (within 1e-6 of a voxel), so that every interface lands on a cell face."""
+    counts = []
+    for layer in stack:
+        n = layer.thickness_um * 1e-6 / dz
+        n_round = int(round(n))
+        if n_round < 1 or abs(n - n_round) > 1e-6:
+            raise OptimizerError(
+                f"layer {layer.material!r} thickness {layer.thickness_um} um is not a whole "
+                f"number of dz={dz * 1e6:.3f} um voxels (gives {n:.4f})")
+        counts.append(n_round)
+    return counts
+
+
+def solve_with_block_stacks(optimizer: "ChipletPlacementOptimizer", layout) -> dict:
+    """Final-layout evaluation with each block's own vertical stack (roadmap step 2).
+
+    The search is unchanged and does not call this. For the given layout, each block that
+    declares a stack has the die voxels under its footprint repainted layer by layer, bottom
+    to top; its power goes into the voxel layer of its power_plane. Blocks without a stack
+    keep the die material and the planar BEOL power at the die's bottom face.
+
+    Only the bottom-sink case is supported. Returns peak_c and T_k (K, physical frame).
+    """
+    o = optimizer
+    if o.sink_side != "bottom":
+        raise OptimizerError("solve_with_block_stacks supports only the bottom sink so far.")
+    if o.overlap_voxels(layout) > 0:
+        raise OptimizerError("layout overlaps; cannot solve with block stacks.")
+
+    gb, z0, z1 = o._build_stack()           # fresh stack: the optimizer's cached solver is untouched
+    dz = o.config.grid.dz
+    q = np.zeros((o.nx, o.ny, o.nz), dtype=np.float64)
+
+    for idx, blk in enumerate(o.catalog):
+        x0, y0 = layout[idx]
+        w, d = o.extents[idx]
+        footprint = (slice(x0, x0 + w), slice(y0, y0 + d))
+        if blk.stack:
+            counts = stack_voxel_counts(blk.stack, dz)
+            if sum(counts) != (z1 - z0):
+                raise OptimizerError(
+                    f"{blk.name}: stack is {sum(counts)} voxels but the die is {z1 - z0} voxels")
+            z = z0
+            plane_z = None
+            for i, (layer, n) in enumerate(zip(blk.stack, counts)):
+                props = MATERIALS[layer.material]
+                kx = props.get("kx", props.get("k")); ky = props.get("ky", props.get("k"))
+                kz = props.get("kz", props.get("k"))
+                gb.kx_map[footprint[0], footprint[1], z:z + n] = kx
+                gb.ky_map[footprint[0], footprint[1], z:z + n] = ky
+                gb.kz_map[footprint[0], footprint[1], z:z + n] = kz
+                gb.rho_map[footprint[0], footprint[1], z:z + n] = props["rho"]
+                gb.cp_map[footprint[0], footprint[1], z:z + n] = props["cp"]
+                if i == blk.power_plane:
+                    plane_z = z            # bottom voxel of the power layer
+                z += n
+            power_z = plane_z
+        else:
+            power_z = z0                   # planar BEOL default: bottom face of the die
+
+        density = blk.power_w / (w * d * o.cell_volume)
+        q[footprint[0], footprint[1], power_z] += density
+
+    solver = ThermalSolver.from_grid_builder(gb, sink_side=o.sink_side)
+    solver.q_map[...] = q
+    T = solver.solve_steady_state(apply_result=False)
+    return {"peak_c": float(T.max()) - KELVIN_OFFSET, "T_k": T}
